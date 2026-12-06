@@ -1,19 +1,34 @@
 <!-- src/components/CreateSetModal.svelte -->
 <script>
     import { onMount, onDestroy } from 'svelte';
-    import { parseStudyNotes } from '../lib/parser.js';
+    import { parseStudyData } from '../lib/parser.js';
+    import { readSheet } from 'read-excel-file/browser';
 
     export let onClose;
-    export let onCreateSet; // Returns (newSet, shouldOpenEditor)
+    export let onCreateSet;
 
     let activeTab = 'blank'; // 'blank' | 'spreadsheet' | 'json'
 
-    // Form State
+    // Metadata Form State
     let title = '';
     let description = '';
     let tagsInput = '';
-    let spreadsheetText = '';
+    let importText = '';
     let jsonText = '';
+
+    // ✨ LIVE REACTIVE PARSER: Auto-detects Kahoot, CSV, TSV, JSON in real time! ✨
+    $: parseResult = parseStudyData(importText);
+
+    // Auto-populate Title, Description & Tags if extracted from Kahoot or Revise JSON
+    $: if (parseResult.title && (!title.trim() || title === 'Untitled Set')) {
+        title = parseResult.title;
+    }
+    $: if (parseResult.tags?.length > 0 && !tagsInput.trim() && parseResult.count > 0) {
+        tagsInput = parseResult.tags.join(', ');
+    }
+    $: if (parseResult.description && !description.trim() && parseResult.count > 0) {
+        description = parseResult.description;
+    }
 
     onMount(() => {
         window.addEventListener('keydown', handleKeydown);
@@ -64,87 +79,65 @@
             }
         ], title.trim());
 
-        onCreateSet(newSet, true); // Opens Question Manager to start editing immediately!
+        onCreateSet(newSet, true); // Opens Question Manager
     }
 
-    // 2. Parse Delimited Text (Spreadsheet / Quizlet export)
-    function handleImportSpreadsheet() {
-        const questions = parseStudyNotes(spreadsheetText);
-
-        if (!spreadsheetText.trim()) return;
-
-        try {
-            const lines = spreadsheetText.trim().split('\n');
-            const questions = [];
-
-            for (const line of lines) {
-                if (!line.trim()) continue;
-
-                // Split by Tab or Comma
-                const parts = line.split(/\t|,/).map(p => p.trim());
-
-                if (parts.length >= 5) {
-                    // Full MCQ Format: Question | Correct | W1 | W2 | W3
-                    questions.push({
-                        question: parts[0],
-                        correct: parts[1],
-                        wrong: parts.slice(2, 5)
-                    });
-                } else if (parts.length >= 2) {
-                    // 2-Column Flashcard Format: Term | Definition
-                    questions.push({
-                        question: parts[0],
-                        correct: parts[1],
-                        wrong: [] // Distractors can be auto-generated later!
-                    });
-                }
-            }
-
-            if (questions.length === 0) {
-                alert('Could not find valid rows. Make sure each line has at least 2 columns (Term | Definition).');
-                return;
-            }
-
-            const newSet = createSetObject(questions, title.trim() || 'Imported Set');
-            onCreateSet(newSet, false); // Opens Set Overview to inspect!
-        } catch (err) {
-            alert('Error parsing spreadsheet: ' + err.message);
+    // 2. Import from Smart Text / Spreadsheet / Kahoot Paste
+    function handleImportParsedData() {
+        if (parseResult.count === 0) {
+            alert('Could not find valid questions. Check your formatting.');
+            return;
         }
+
+        const newSet = createSetObject(
+            parseResult.questions, 
+            parseResult.title || title.trim() || 'Imported Set'
+        );
+        onCreateSet(newSet, false); // Opens Set Overview
     }
 
-    // 3. Import JSON file or text
-    function handleFileUpload(e) {
+    // 3. File Upload (.json or .csv/.txt)
+    async function handleFileUpload(e) {
         const file = e.target.files[0];
         if (!file) return;
 
+        const fileName = file.name.toLowerCase();
+
+        // ✨ IF EXCEL (.xlsx), UNZIP IT WITH readSheet! ✨
+        if (fileName.endsWith('.xlsx')) {
+            try {
+                const rows = await readSheet(file);
+                
+                // Convert 2D rows array into clean RFC-4180 CSV
+                const csvString = rows.map(row =>
+                    row.map(cell => {
+                        if (cell === null || cell === undefined) return '';
+                        const str = String(cell);
+                        return (str.includes(',') || str.includes('"') || str.includes('\n'))
+                            ? `"${str.replace(/"/g, '""')}"`
+                            : str;
+                    }).join(',')
+                ).join('\n');
+
+                // Put the clean CSV straight into the paste box & trigger live detection!
+                importText = csvString;
+                e.target.value = '';
+            } catch (err) {
+                alert('Error reading Excel file: ' + err.message);
+            }
+            return;
+        }
+
+        // Otherwise, read as plain text (.json, .csv, .tsv, .txt)
         const reader = new FileReader();
         reader.onload = (event) => {
-            try {
-                const parsed = JSON.parse(event.target.result);
-                if (!Array.isArray(parsed)) throw new Error('JSON must be an array of questions');
-                
-                const fileName = file.name.replace('.json', '');
-                const newSet = createSetObject(parsed, title.trim() || fileName);
-                onCreateSet(newSet, false);
-            } catch (err) {
-                alert('Error importing JSON file: ' + err.message);
+            importText = event.target.result;
+            if (!title.trim() && !fileName.includes('kahoot')) {
+                title = file.name.replace(/\.[^/.]+$/, '');
             }
+            e.target.value = '';
         };
         reader.readAsText(file);
-    }
-
-    function handleImportJsonText() {
-        if (!jsonText.trim()) return;
-
-        try {
-            const parsed = JSON.parse(jsonText.trim());
-            if (!Array.isArray(parsed)) throw new Error('JSON must be an array of questions');
-
-            const newSet = createSetObject(parsed, title.trim() || 'Imported JSON Set');
-            onCreateSet(newSet, false);
-        } catch (err) {
-            alert('Error parsing JSON text: ' + err.message);
-        }
     }
 </script>
 
@@ -157,7 +150,7 @@
             <button class="ghost-close-btn" on:click={onClose}>×</button>
         </div>
 
-        <!-- TABS: Source Method -->
+        <!-- TABS -->
         <div class="source-tabs">
             <button 
                 class="tab-btn" 
@@ -168,31 +161,24 @@
             </button>
             <button 
                 class="tab-btn" 
-                class:active={activeTab === 'spreadsheet'}
-                on:click={() => activeTab = 'spreadsheet'}
+                class:active={activeTab === 'import'}
+                on:click={() => activeTab = 'import'}
             >
-                Paste notes / spreadsheet
-            </button>
-            <button 
-                class="tab-btn" 
-                class:active={activeTab === 'json'}
-                on:click={() => activeTab = 'json'}
-            >
-                Import JSON
+                Paste notes / spreadsheet / Kahoot
             </button>
         </div>
 
         <!-- MODAL BODY -->
         <div class="modal-body">
             
-            <!-- Metadata Fields (Shared across all tabs) -->
+            <!-- Metadata Fields -->
             <div class="meta-fields">
                 <div class="field-row">
                     <label class="field-label">Set Title</label>
                     <input 
                         type="text" 
                         class="clean-input" 
-                        placeholder="e.g. Biology 102 — Exam 2"
+                        placeholder="e.g. Network Defensive Security"
                         bind:value={title} 
                     />
                 </div>
@@ -203,7 +189,7 @@
                         <input 
                             type="text" 
                             class="clean-input" 
-                            placeholder="Biology, Midterm 1"
+                            placeholder="Networking, Exam 2"
                             bind:value={tagsInput} 
                         />
                     </div>
@@ -212,7 +198,7 @@
                         <input 
                             type="text" 
                             class="clean-input" 
-                            placeholder="Chapters 4-7, cell structure..."
+                            placeholder="Chapters 4-7..."
                             bind:value={description} 
                         />
                     </div>
@@ -233,57 +219,53 @@
                     </div>
                 </div>
 
-            <!-- TAB 2: PASTE SPREADSHEET / QUIZLET -->
-            {:else if activeTab === 'spreadsheet'}
+            <!-- TAB 2: UNIFIED IMPORT & KAHOOT PASTE -->
+            {:else if activeTab === 'import'}
                 <div class="tab-content">
                     <p class="tab-explainer">
-                        Paste rows from Google Sheets, Excel, or Quizlet export. <br />
-                        Supports <strong>Term | Definition</strong> (2 columns) or <strong>Question | Correct | Wrong 1 | Wrong 2 | Wrong 3</strong> (5 columns).
+                        Paste cells directly from Excel, Google Sheets, or a <strong>Kahoot export spreadsheet</strong>. It will auto-detect the correct answers and distractors automatically!
                     </p>
                     
                     <textarea 
                         class="clean-textarea" 
-                        rows="6" 
-                        placeholder="Mitochondria &#9; Powerhouse of the cell&#10;Ribosome &#9; Site of protein synthesis..."
-                        bind:value={spreadsheetText}
+                        rows="7" 
+                        placeholder="Paste Kahoot export rows or Term | Definition here..."
+                        bind:value={importText}
                     ></textarea>
+
+                    <!-- ✨ LIVE DETECTION PILL ✨ -->
+                    {#if parseResult.count > 0}
+                        <div class="detection-pill success">
+                            <span class="pill-icon">✓</span>
+                            <span>Detected: <strong>{parseResult.detectedType}</strong> · {parseResult.count} {parseResult.count === 1 ? 'card' : 'cards'} ready</span>
+                        </div>
+                    {:else if importText.trim().length > 0}
+                        <div class="detection-pill warning">
+                            <span>Scanning format... Make sure your rows contain questions and answers.</span>
+                        </div>
+                    {/if}
+
+                    <div class="upload-row">
+    <label for="jsonUploadField" class="btn btn-secondary" style="font-size: 0.9em; padding: 8px 14px;">
+        Upload file (.xlsx, .csv, .json)
+    </label>
+    <input 
+        type="file" 
+        id="jsonUploadField" 
+        accept=".xlsx,.json,.csv,.tsv,.txt" 
+        style="display: none;" 
+        on:change={handleFileUpload} 
+    />
+</div>
 
                     <div class="action-footer">
                         <button class="btn btn-secondary" on:click={onClose}>Cancel</button>
-                        <button class="btn btn-primary" on:click={handleImportSpreadsheet}>
-                            Parse & Import Deck →
-                        </button>
-                    </div>
-                </div>
-
-            <!-- TAB 3: IMPORT JSON -->
-            {:else if activeTab === 'json'}
-                <div class="tab-content">
-                    <div class="upload-dropzone">
-                        <label for="jsonUploadField" class="btn btn-secondary">
-                            Choose JSON File
-                        </label>
-                        <input 
-                            type="file" 
-                            id="jsonUploadField" 
-                            accept=".json" 
-                            style="display: none;" 
-                            on:change={handleFileUpload} 
-                        />
-                        <span class="dropzone-sub">or paste JSON below</span>
-                    </div>
-
-                    <textarea 
-                        class="clean-textarea" 
-                        rows="4" 
-                        placeholder={'[\n  { "question": "...", "correct": "...", "wrong": [...] }\n]'}
-                        bind:value={jsonText}
-                    ></textarea>
-
-                    <div class="action-footer">
-                        <button class="btn btn-secondary" on:click={onClose}>Cancel</button>
-                        <button class="btn btn-primary" on:click={handleImportJsonText}>
-                            Import from JSON →
+                        <button 
+                            class="btn btn-primary" 
+                            disabled={parseResult.count === 0}
+                            on:click={handleImportParsedData}
+                        >
+                            Import {parseResult.count > 0 ? `${parseResult.count} Cards` : 'Deck'} →
                         </button>
                     </div>
                 </div>
@@ -295,195 +277,48 @@
 </div>
 
 <style>
+    /* ... keep your existing modal styles ... */
     .modal-overlay {
         position: fixed;
-        top: 0;
-        left: 0;
-        right: 0;
-        bottom: 0;
+        top: 0; left: 0; right: 0; bottom: 0;
         background: var(--overlay-bg);
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        z-index: 1100;
-        padding: 24px;
-        box-sizing: border-box;
+        display: flex; align-items: center; justify-content: center;
+        z-index: 1100; padding: 24px; box-sizing: border-box;
     }
-
     .create-modal {
         background: var(--bg-card);
         border: 1px solid var(--border-primary);
-        width: 100%;
-        max-width: 640px;
-        display: flex;
-        flex-direction: column;
-        box-shadow: 0 16px 48px var(--shadow-light);
-        box-sizing: border-box;
+        width: 100%; max-width: 660px;
+        display: flex; flex-direction: column;
+        box-shadow: 0 16px 48px var(--shadow-light); box-sizing: border-box;
     }
-
-    /* HEADER */
     .modal-header {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        padding: 18px 24px;
-        border-bottom: 1px solid var(--border-primary);
+        display: flex; justify-content: space-between; align-items: center;
+        padding: 18px 24px; border-bottom: 1px solid var(--border-primary);
         background: var(--bg-secondary);
     }
-
-    .modal-title {
-        font-size: 1.15em;
-        font-weight: 700;
-        color: var(--text-primary);
-        margin: 0;
-    }
-
-    .ghost-close-btn {
-        background: none;
-        border: none;
-        color: var(--text-secondary);
-        font-size: 1.4em;
-        line-height: 1;
-        cursor: pointer;
-        transition: color 0.15s ease;
-    }
-
-    .ghost-close-btn:hover {
-        color: var(--incorrect-color);
-    }
-
-    /* TABS */
-    .source-tabs {
-        display: flex;
-        border-bottom: 1px solid var(--border-primary);
-        background: var(--bg-card);
-    }
-
-    .tab-btn {
-        flex: 1;
-        background: transparent;
-        border: none;
-        border-bottom: 2px solid transparent;
-        padding: 12px;
-        font-size: 0.88em;
-        font-family: inherit;
-        color: var(--text-secondary);
-        cursor: pointer;
-        transition: all 0.15s ease;
-    }
-
-    .tab-btn:hover {
-        color: var(--text-primary);
-        background: var(--bg-secondary);
-    }
-
-    .tab-btn.active {
-        color: var(--text-primary);
-        font-weight: 600;
-        border-bottom-color: var(--accent-color);
-        background: var(--bg-secondary);
-    }
-
-    /* BODY */
-    .modal-body {
-        padding: 24px;
-        display: flex;
-        flex-direction: column;
-        gap: 20px;
-        text-align: left;
-    }
-
-    .meta-fields {
-        display: flex;
-        flex-direction: column;
-        gap: 14px;
-        padding-bottom: 18px;
-        border-bottom: 1px solid var(--border-primary);
-    }
-
-    .field-row {
-        display: flex;
-        flex-direction: column;
-        gap: 6px;
-    }
-
-    .field-row-split {
-        display: grid;
-        grid-template-columns: 1fr 1fr;
-        gap: 14px;
-    }
-
-    .split-col {
-        display: flex;
-        flex-direction: column;
-        gap: 6px;
-    }
-
-    .field-label {
-        font-size: 0.84em;
-        font-weight: 600;
-        color: var(--text-secondary);
-    }
-
-    .clean-input {
-        background: var(--bg-primary);
-        border: 1px solid var(--border-secondary);
-        color: var(--text-primary);
-        padding: 9px 12px;
-        font-family: inherit;
-        font-size: 0.95em;
-        width: 100%;
-        box-sizing: border-box;
-    }
-
-    .clean-textarea {
-        background: var(--bg-primary);
-        border: 1px solid var(--border-secondary);
-        color: var(--text-primary);
-        padding: 10px 12px;
-        font-family: monospace;
-        font-size: 0.88em;
-        width: 100%;
-        box-sizing: border-box;
-        resize: vertical;
-        line-height: 1.4;
-    }
-
-    .clean-input:focus, .clean-textarea:focus {
-        outline: none;
-        border-color: var(--accent-color);
-    }
-
-    /* TAB SPECIFICS */
-    .tab-content {
-        display: flex;
-        flex-direction: column;
-        gap: 14px;
-    }
-
-    .tab-explainer {
-        font-size: 0.88em;
-        color: var(--text-secondary);
-        line-height: 1.5;
-        margin: 0;
-    }
-
-    .upload-dropzone {
-        display: flex;
-        align-items: center;
-        gap: 12px;
-        padding: 12px 0;
-    }
-
-    .dropzone-sub {
-        font-size: 0.82em;
-        color: var(--text-secondary);
-    }
-
-    .action-footer {
-        display: flex;
-        justify-content: flex-end;
-        gap: 10px;
-        margin-top: 10px;
-    }
+    .modal-title { font-size: 1.15em; font-weight: 700; color: var(--text-primary); margin: 0; }
+    .ghost-close-btn { background: none; border: none; color: var(--text-secondary); font-size: 1.4em; line-height: 1; cursor: pointer; }
+    .ghost-close-btn:hover { color: var(--incorrect-color); }
+    .source-tabs { display: flex; border-bottom: 1px solid var(--border-primary); background: var(--bg-card); }
+    .tab-btn { flex: 1; background: transparent; border: none; border-bottom: 2px solid transparent; padding: 12px; font-size: 0.9em; font-family: inherit; color: var(--text-secondary); cursor: pointer; transition: all 0.15s ease; }
+    .tab-btn:hover { color: var(--text-primary); background: var(--bg-secondary); }
+    .tab-btn.active { color: var(--text-primary); font-weight: 600; border-bottom-color: var(--accent-color); background: var(--bg-secondary); }
+    .modal-body { padding: 24px; display: flex; flex-direction: column; gap: 18px; text-align: left; }
+    .meta-fields { display: flex; flex-direction: column; gap: 12px; padding-bottom: 16px; border-bottom: 1px solid var(--border-primary); }
+    .field-row { display: flex; flex-direction: column; gap: 6px; }
+    .field-row-split { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    .split-col { display: flex; flex-direction: column; gap: 6px; }
+    .field-label { font-size: 0.84em; font-weight: 600; color: var(--text-secondary); }
+    .clean-input { background: var(--bg-primary); border: 1px solid var(--border-secondary); color: var(--text-primary); padding: 9px 12px; font-family: inherit; font-size: 0.95em; width: 100%; box-sizing: border-box; }
+    .clean-textarea { background: var(--bg-primary); border: 1px solid var(--border-secondary); color: var(--text-primary); padding: 10px 12px; font-family: monospace; font-size: 0.85em; width: 100%; box-sizing: border-box; resize: vertical; line-height: 1.4; }
+    .clean-input:focus, .clean-textarea:focus { outline: none; border-color: var(--accent-color); }
+    .tab-content { display: flex; flex-direction: column; gap: 14px; }
+    .tab-explainer { font-size: 0.88em; color: var(--text-secondary); line-height: 1.5; margin: 0; }
+    .upload-row { display: flex; align-items: center; }
+    .detection-pill { font-size: 0.86em; padding: 8px 12px; display: flex; align-items: center; gap: 8px; border: 1px solid transparent; }
+    .detection-pill.success { background: rgba(59, 102, 64, 0.12); border-color: var(--correct-color); color: var(--correct-color); }
+    .detection-pill.warning { background: rgba(163, 93, 72, 0.1); border-color: var(--incorrect-color); color: var(--incorrect-color); }
+    .pill-icon { font-weight: bold; }
+    .action-footer { display: flex; justify-content: flex-end; gap: 10px; margin-top: 8px; }
 </style>

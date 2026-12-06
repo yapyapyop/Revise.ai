@@ -239,6 +239,9 @@
         selectedSet.updatedAt = Date.now();
         saveSet(selectedSet);
         allSets = loadAllSets();
+        
+        selectedSet = allSets.find(s => s.id === selectedSet.id) || allSets[0];
+        
         clearActiveSession();
         activeSession = null;
     }
@@ -348,9 +351,21 @@
 
 {#if showQuestionManager}
     <QuestionManager 
-        questions={selectedSet.questions}
+        currentSet={selectedSet}
+        canDeleteSet={allSets.length > 1}
         onClose={() => showQuestionManager = false}
         onSave={handleSaveQuestions}
+        onDeleteSet={(setToDelete) => {
+            deleteSetById(setToDelete.id);
+            allSets = loadAllSets();
+            selectedSet = allSets[0] || null;
+            if (activeSession?.setId === setToDelete.id) {
+                clearActiveSession();
+                activeSession = null;
+            }
+            showQuestionManager = false;
+            currentScreen = 'dashboard';
+        }}
     />
 {/if}
 
